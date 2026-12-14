@@ -81,7 +81,7 @@ echo "Step 2: Training 4D Gaussians..."
 echo "========================================"
 
 # Step 2: Train
-CUDA_VISIBLE_DEVICES=$GPU_ID python src/simple_trainer_freetime_4d_pure_relocation.py $CONFIG \
+CUDA_VISIBLE_DEVICES=$GPU_ID python src/simple_trainer.py $CONFIG \
     --data-dir "$DATA_DIR" \
     --init-npz-path "$NPZ_PATH" \
     --result-dir "$RESULT_DIR" \

@@ -683,7 +683,7 @@ def main():
     print(f"Saved to: {output_path}")
     print(f"File size: {file_size_mb:.1f} MB")
     print(f"\nNext step: Train with default_keyframe config:")
-    print(f"  python src/simple_trainer_freetime_4d_pure_relocation.py default_keyframe \\")
+    print(f"  python src/simple_trainer.py default_keyframe \\")
     print(f"      --init-npz-path {output_path} \\")
     print(f"      --start-frame {args.frame_start} --end-frame {args.frame_end + 1}")
     print("=" * 70)

@@ -530,6 +530,23 @@ class FreeTimeParser:
             self.imsize_dict[camera_id] = (roi_undist[2], roi_undist[3])
 
 
+def load_sync_offsets(data_dir: str) -> Dict[str, float]:
+    """Load optional per-camera synchronization offsets (in seconds) from <data_dir>/sync.json.
+
+    Follows the SelfCap / EasyVolcap convention:
+        actual_timestamp_sec = frame_index / video_fps - sync[cam_name]
+    Returns an empty dict when sync.json is not present.
+    """
+    sync_path = os.path.join(data_dir, "sync.json")
+    if not os.path.isfile(sync_path):
+        return {}
+    with open(sync_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected dict in {sync_path}, got {type(raw).__name__}")
+    return {str(k): float(v) for k, v in raw.items()}
+
+
 class FreeTimeDataset:
     """
     Dataset for FreeTime training - full sequence without GOP chunking.
@@ -547,6 +564,8 @@ class FreeTimeDataset:
         test_set: List[int] = None,
         remove_set: List[int] = None,
         alpha_mode: Literal["ignore", "transparent"] = "ignore",
+        sync_offsets: Optional[Dict[str, float]] = None,
+        video_fps: float = 60.0,
     ):
         """
         Args:
@@ -557,6 +576,8 @@ class FreeTimeDataset:
             test_set: List of camera indices for testing
             remove_set: List of camera indices to exclude
             alpha_mode: "transparent" requires straight RGBA and supervises opacity.
+            sync_offsets: Optional mapping {cam_name: offset_sec} from sync.json.
+            video_fps: Capture frame rate used to convert sync_offsets seconds to frames.
         """
         self.parser = parser
         self.split = split
@@ -564,7 +585,11 @@ class FreeTimeDataset:
         self.load_depths = load_depths
         if alpha_mode not in ("ignore", "transparent"):
             raise ValueError(f"Unsupported alpha mode: {alpha_mode}")
+        if video_fps <= 0:
+            raise ValueError(f"video_fps must be positive, got {video_fps}")
         self.alpha_mode = alpha_mode
+        self.sync_offsets = dict(sync_offsets) if sync_offsets else {}
+        self.video_fps = float(video_fps)
         self.total_frames = parser.total_frames
         self.start_frame = parser.start_frame
 
@@ -590,6 +615,17 @@ class FreeTimeDataset:
 
         print(f"[FreeTimeDataset] {split}: {len(self.camera_indices)} cameras × "
               f"{self.total_frames} frames = {len(self.pairs)} samples")
+        if self.sync_offsets and self.camera_indices:
+            matched = [
+                -self.video_fps * self.sync_offsets[parser.camera_names[i]]
+                for i in self.camera_indices
+                if parser.camera_names[i] in self.sync_offsets
+            ]
+            if matched:
+                print(
+                    f"[FreeTimeDataset] {split}: sync.json active for {len(matched)}/{len(self.camera_indices)} "
+                    f"cameras (fps={self.video_fps:g}, time shift [{min(matched):+.2f}, {max(matched):+.2f}] frames)"
+                )
 
     def __len__(self):
         return len(self.pairs)
@@ -656,8 +692,12 @@ class FreeTimeDataset:
             K[1, 2] -= y
 
         # CRITICAL: Normalize time over FULL sequence (not GOP)
-        # time = frame_offset / (total_frames - 1) -> [0, 1]
-        time = frame_offset / max(self.total_frames - 1, 1)
+        # Apply per-camera sync.json offset when present:
+        #   actual_timestamp = frame / video_fps - sync[cam]  (SelfCap / EasyVolcap convention)
+        cam_name = self.parser.camera_names[cam_idx]
+        sync_sec = self.sync_offsets.get(cam_name, 0.0) if self.sync_offsets else 0.0
+        effective_frame = float(frame_offset) - self.video_fps * sync_sec
+        time = effective_frame / max(self.total_frames - 1, 1)
 
         data = {
             "K": torch.from_numpy(K).float(),

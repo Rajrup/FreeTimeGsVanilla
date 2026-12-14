@@ -66,27 +66,27 @@ At the end of training, the following are generated:
 Usage Examples
 --------------
 # Basic training with MCMC strategy
-CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \\
+CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py mcmc \\
     --data-dir /path/to/data \\
     --init-npz-path /path/to/init_points.npz \\
     --result-dir /path/to/results \\
     --start-frame 0 --end-frame 300
 
 # Training with DefaultStrategy
-CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py default \\
+CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py default \\
     --data-dir /path/to/data \\
     --init-npz-path /path/to/init_points.npz \\
     --result-dir /path/to/results
 
 # Resume training from checkpoint
-CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \\
+CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py mcmc \\
     --data-dir /path/to/data \\
     --init-npz-path /path/to/init_points.npz \\
     --result-dir /path/to/results \\
     --ckpt-path /path/to/results/ckpts/ckpt_29999.pt
 
 # Export PLY sequence and videos from checkpoint (no training)
-CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \\
+CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py mcmc \\
     --data-dir /path/to/data \\
     --init-npz-path /path/to/init_points.npz \\
     --result-dir /path/to/results \\
@@ -94,7 +94,7 @@ CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \\
     --export-only
 
 # Custom training parameters
-CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \\
+CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py mcmc \\
     --data-dir /path/to/data \\
     --init-npz-path /path/to/init_points.npz \\
     --result-dir /path/to/results \\
@@ -174,7 +174,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from datasets.FreeTime_dataset import FreeTimeParser, FreeTimeDataset, skip_none_collate
+from datasets.FreeTime_dataset import FreeTimeParser, FreeTimeDataset, load_sync_offsets, skip_none_collate
 from foreground_loss import composite_foreground, foreground_mse_loss
 from utils import knn, rgb_to_sh, set_random_seed
 from init_common import read_init_arrays, apply_scene_transform
@@ -285,6 +285,10 @@ class Config:
     test_every: int = 8
     """Use every N-th camera for validation (others used for training)."""
 
+    test_cameras: Optional[List[str]] = None
+    """Optional explicit list of camera names (e.g. ['0007']) for validation.
+    Overrides test_every when provided."""
+
     # ==================== Frame Range ====================
     start_frame: int = 0
     """Starting frame index (inclusive). Time t=0 corresponds to this frame."""
@@ -293,6 +297,12 @@ class Config:
     """Ending frame index (exclusive). Time t=1 corresponds to end_frame - 1."""
     frame_step: int = 1
     """Step between frames when loading data."""
+
+    use_sync_json: bool = True
+    """Automatically apply per-camera sync.json timestamp offsets (seconds) when present in data_dir."""
+
+    video_fps: float = 60.0
+    """Capture frame rate (FPS) used to convert sync.json offsets from seconds to frame units."""
 
     # ==================== Sampling from Init NPZ ====================
     max_samples: int = 2_000_000
@@ -436,6 +446,11 @@ class Config:
     lambda_4d_reg: float = 1e-3
     """Weight for 4D regularization loss: Lreg = (1/N) * Σ(σ * stop_grad[σ(t)]).
     Paper value: λreg = 1e-2. Reduced to 1e-3 to prevent over-suppression."""
+
+    mask_4d_reg_to_visible: bool = False
+    """Restrict 4D opacity regularization to Gaussians visible in the current frame
+    (info['gaussian_ids']), preventing Adam(eps=1e-15) from decaying culled dynamic
+    Gaussians at inactive timestamps."""
 
     lambda_duration_reg: float = 1e-3
     """Weight for duration regularization. Penalizes wide temporal windows
@@ -611,6 +626,12 @@ class Config:
 
     export_ply_frame_step: int = 1
     """Export every Nth frame. Set to 5 to export every 5th frame (5x smaller)."""
+
+    export_ply_layout: Literal["flat", "frames"] = "flat"
+    """Directory layout for full (non-compact) per-frame PLY export:
+    - 'flat': <result_dir>/ply_sequence_step<step>/frame_XXXXXX.ply
+    - 'frames': <result_dir>/frames/<frame:04d>/point_cloud/iteration_<step+1>/point_cloud.ply
+    """
 
     # ==================== Strategy ====================
     strategy: Union[DefaultStrategy, MCMCStrategy] = field(
@@ -1057,13 +1078,42 @@ class FreeTime4DRunner:
             start_frame=cfg.start_frame,
             end_frame=cfg.end_frame,
         )
-        # Create test_set: every N-th camera for validation
+        # Create test_set: explicit camera names or every N-th camera for validation
         num_cameras = len(self.parser.camera_names)
-        test_set = list(range(0, num_cameras, cfg.test_every))
-        print(f"[FreeTime4D] Using {len(test_set)} cameras for validation (every {cfg.test_every}-th of {num_cameras})")
+        if cfg.test_cameras:
+            name_to_idx = {name: i for i, name in enumerate(self.parser.camera_names)}
+            missing = [name for name in cfg.test_cameras if name not in name_to_idx]
+            if missing:
+                raise ValueError(
+                    f"Unknown --test-cameras {missing}; available: {self.parser.camera_names}"
+                )
+            test_set = sorted(name_to_idx[name] for name in cfg.test_cameras)
+            print(
+                f"[FreeTime4D] Using explicit validation cameras: "
+                f"{[self.parser.camera_names[i] for i in test_set]} (indices {test_set})"
+            )
+        else:
+            test_set = list(range(0, num_cameras, cfg.test_every))
+            print(f"[FreeTime4D] Using {len(test_set)} cameras for validation (every {cfg.test_every}-th of {num_cameras})")
+        self.test_set = test_set
+        self.sync_offsets = load_sync_offsets(cfg.data_dir) if cfg.use_sync_json else {}
 
-        self.trainset = FreeTimeDataset(self.parser, split="train", test_set=test_set, alpha_mode=cfg.alpha_mode)
-        self.valset = FreeTimeDataset(self.parser, split="val", test_set=test_set, alpha_mode=cfg.alpha_mode)
+        self.trainset = FreeTimeDataset(
+            self.parser,
+            split="train",
+            test_set=test_set,
+            alpha_mode=cfg.alpha_mode,
+            sync_offsets=self.sync_offsets,
+            video_fps=cfg.video_fps,
+        )
+        self.valset = FreeTimeDataset(
+            self.parser,
+            split="val",
+            test_set=test_set,
+            alpha_mode=cfg.alpha_mode,
+            sync_offsets=self.sync_offsets,
+            video_fps=cfg.video_fps,
+        )
         self.scene_scale = self.parser.scene_scale * 1.1 * cfg.global_scale
         print(f"[FreeTime4D] Scene scale: {self.scene_scale}")
         print(f"[FreeTime4D] Train: {len(self.trainset)}, Val: {len(self.valset)}")
@@ -1144,8 +1194,10 @@ class FreeTime4DRunner:
         else:
             assert_never(self.cfg.strategy)
 
-        # Gradient accumulator for relocation sampling score
+        # Gradient accumulator for relocation sampling score (per-Gaussian active count
+        # ensures short-duration dynamic Gaussians are not penalized relative to static ones)
         self.grad_accum = torch.zeros(len(self.splats["means"]), device=self.device)
+        self.grad_active_count = torch.zeros(len(self.splats["means"]), device=self.device)
         self.grad_count = 0
 
         # Losses
@@ -1224,6 +1276,7 @@ class FreeTime4DRunner:
 
         # Resize gradient accumulator to match loaded Gaussians
         self.grad_accum = torch.zeros(len(self.splats["means"]), device=self.device)
+        self.grad_active_count = torch.zeros(len(self.splats["means"]), device=self.device)
         self.grad_count = 0
 
         # Reinitialize optimizers for the new splats (needed for resume training)
@@ -1253,6 +1306,8 @@ class FreeTime4DRunner:
                     raise ValueError("Checkpoint relocation statistics do not match its point count")
                 self.strategy_state = state["strategy_state"]
                 self.grad_accum = state["grad_accum"].to(self.device)
+                if "grad_active_count" in state and state["grad_active_count"].shape == self.grad_accum.shape:
+                    self.grad_active_count = state["grad_active_count"].to(self.device)
                 self.grad_count = state["grad_count"]
                 restore_rng_state(state["rng"], self.device)
 
@@ -1263,9 +1318,9 @@ class FreeTime4DRunner:
             "times_lr", "durations_lr", "velocity_lr_start", "velocity_lr_end",
             "freeze_times", "freeze_durations", "phases", "lambda_img", "lambda_ssim",
             "min_duration_frames", "max_duration_frames", "random_bkgd", "sh_degree",
-            "packed", "antialiased", "near_plane", "far_plane",
+            "packed", "antialiased", "near_plane", "far_plane", "use_sync_json", "video_fps",
             "lambda_perc", "lambda_alpha", "lambda_foreground", "lpips_interval",
-            "lambda_4d_reg", "lambda_duration_reg", "reg_4d_start_step", "sh_degree_interval",
+            "lambda_4d_reg", "mask_4d_reg_to_visible", "lambda_duration_reg", "reg_4d_start_step", "sh_degree_interval",
             "use_relocation", "densification_start_step", "relocation_every", "relocation_stop_iter",
             "relocation_opacity_threshold", "relocation_max_ratio", "relocation_lambda_grad",
             "relocation_lambda_opa", "use_pruning", "prune_every", "prune_stop_iter",
@@ -1288,6 +1343,7 @@ class FreeTime4DRunner:
                 scene_scale=self.scene_scale, effective_init_duration=self.effective_init_duration,
                 strategy_type=type(self.cfg.strategy).__name__, strategy_config=asdict(self.cfg.strategy),
                 strategy_state=self.strategy_state, grad_accum=self.grad_accum,
+                grad_active_count=getattr(self, "grad_active_count", torch.zeros_like(self.grad_accum)),
                 grad_count=self.grad_count, rng=capture_rng_state(self.device),
             ),
         )
@@ -1605,8 +1661,13 @@ class FreeTime4DRunner:
             n_dead = len(dead_idx)
 
             # Compute sampling score: s = λg·∇g + λo·σ
-            # Normalize gradient accumulator
-            if self.grad_count > 0:
+            # Normalize gradient accumulator by per-Gaussian active count when available so
+            # short-duration dynamic Gaussians are scored fairly against always-visible static ones
+            active_cnt = getattr(self, "grad_active_count", None)
+            if active_cnt is not None and len(active_cnt) == len(self.grad_accum) and active_cnt.sum() > 0:
+                grad_score = torch.where(active_cnt > 0, self.grad_accum / active_cnt.clamp_min(1.0), torch.zeros_like(self.grad_accum))
+                grad_score = grad_score / (grad_score.max() + 1e-8)
+            elif self.grad_count > 0:
                 grad_score = self.grad_accum / self.grad_count
                 grad_score = grad_score / (grad_score.max() + 1e-8)  # Normalize to [0, 1]
             else:
@@ -1635,10 +1696,13 @@ class FreeTime4DRunner:
             source_idx = alive_idx[sampled]
 
             # Copy parameters from source to dead
+            source_scale = torch.exp(self.splats["scales"][source_idx]).max(dim=-1, keepdim=True).values
+            reloc_std = torch.clamp(source_scale * 0.25, min=1e-4, max=0.003 * self.scene_scale)
+
             def param_fn(name: str, p: Tensor) -> Tensor:
                 if name == "means":
-                    # Add small noise to positions
-                    noise = torch.randn(n_dead, 3, device=self.device) * 0.01 * self.scene_scale
+                    # Add scale-aware small noise to positions
+                    noise = torch.randn(n_dead, 3, device=self.device) * reloc_std
                     p[dead_idx] = p[source_idx] + noise
                 elif name == "opacities":
                     # Reset opacity to slightly below source to let it learn
@@ -1660,6 +1724,8 @@ class FreeTime4DRunner:
 
             # A new population needs a fresh gradient-score window.
             self.grad_accum.zero_()
+            if getattr(self, "grad_active_count", None) is not None:
+                self.grad_active_count.zero_()
             self.grad_count = 0
 
         return n_dead
@@ -1694,6 +1760,7 @@ class FreeTime4DRunner:
 
             # Resize gradient accumulator
             self.grad_accum = torch.zeros(len(self.splats["means"]), device=self.device)
+            self.grad_active_count = torch.zeros(len(self.splats["means"]), device=self.device)
 
         return n_prune
 
@@ -1747,6 +1814,7 @@ class FreeTime4DRunner:
 
             # Resize gradient accumulator
             self.grad_accum = torch.zeros(len(self.splats["means"]), device=self.device)
+            self.grad_active_count = torch.zeros(len(self.splats["means"]), device=self.device)
 
             if n_prune > 0:
                 print(f"[Budget Prune] Step {step}: Removed {n_prune:,} Gaussians "
@@ -1881,7 +1949,8 @@ class FreeTime4DRunner:
             ssim_loss = 1.0 - ssim_val
 
             # 3. LPIPS Loss (perceptual similarity) - paper: λperc=0.01
-            use_lpips = cfg.lambda_perc > 0 and step % policy.lpips_interval == 0
+            eff_lambda_perc = cfg.lambda_perc * policy.lambda_perc_factor
+            use_lpips = eff_lambda_perc > 0 and step % policy.lpips_interval == 0
             lpips_loss = self.lpips(colors_p, pixels_p) * policy.lpips_interval if use_lpips else colors.new_zeros(())
             if use_lpips:
                 self.lpips.reset()
@@ -1893,8 +1962,13 @@ class FreeTime4DRunner:
             # Lreg(t) = (1/N) * Σ(σ * sg[σ(t)]) - stop-gradient on temporal opacity
             reg_4d_loss = torch.tensor(0.0, device=device)
             duration_reg_loss = torch.tensor(0.0, device=device)
-            if step >= cfg.reg_4d_start_step and cfg.lambda_4d_reg > 0:
+            eff_lambda_4d_reg = cfg.lambda_4d_reg * policy.lambda_4d_reg_factor
+            if step >= cfg.reg_4d_start_step and eff_lambda_4d_reg > 0:
                 temporal_opacity = info["temporal_opacity"]
+                if cfg.mask_4d_reg_to_visible and "gaussian_ids" in info:
+                    vis_mask = torch.zeros_like(temporal_opacity)
+                    vis_mask[info["gaussian_ids"]] = 1.0
+                    temporal_opacity = temporal_opacity * vis_mask
                 reg_4d_loss = self.compute_4d_regularization(temporal_opacity)
 
                 # Duration regularization: penalize wide temporal windows (cause blur)
@@ -1910,8 +1984,8 @@ class FreeTime4DRunner:
             # Paper: λimg=0.8, λssim=0.2, λperc=0.01, λreg=1e-2
             loss_img = cfg.lambda_img * l1_loss
             loss_ssim = cfg.lambda_ssim * ssim_loss
-            loss_lpips = cfg.lambda_perc * lpips_loss
-            loss_4d_reg = cfg.lambda_4d_reg * reg_4d_loss
+            loss_lpips = eff_lambda_perc * lpips_loss
+            loss_4d_reg = eff_lambda_4d_reg * reg_4d_loss
             loss_dur_reg = cfg.lambda_duration_reg * duration_reg_loss
 
             # Total loss
@@ -1926,6 +2000,7 @@ class FreeTime4DRunner:
                 grad_mag = self.splats["means"].grad.norm(dim=-1)
                 if len(self.grad_accum) == len(grad_mag):
                     self.grad_accum += grad_mag
+                    self.grad_active_count += (grad_mag > 0).float()
                     self.grad_count += 1
 
             # Optimizer step
@@ -1949,8 +2024,15 @@ class FreeTime4DRunner:
             # Only run densification after settling phase
             if in_refinement:  # step >= densification_start_step
                 # Periodic relocation - BEFORE strategy step!
-                # This prevents MCMC from pruning Gaussians we want to relocate
-                if cfg.use_relocation:
+                # Pause relocation during DefaultStrategy's post-reset window so dead
+                # floaters actually get pruned right after opacity resets.
+                in_reset_pause = (
+                    isinstance(self.cfg.strategy, DefaultStrategy)
+                    and self.cfg.strategy.reset_every > 0
+                    and step >= self.cfg.strategy.reset_every
+                    and (step % self.cfg.strategy.reset_every) <= self.cfg.strategy.pause_refine_after_reset
+                )
+                if cfg.use_relocation and not in_reset_pause:
                     if step < cfg.relocation_stop_iter:
                         if step % cfg.relocation_every == 0:
                             n_relocated = self.relocate_gaussians(step)
@@ -1985,6 +2067,7 @@ class FreeTime4DRunner:
             # Resize gradient accumulator if strategy changed Gaussian count
             if len(self.grad_accum) != len(self.splats["means"]):
                 self.grad_accum = torch.zeros(len(self.splats["means"]), device=self.device)
+                self.grad_active_count = torch.zeros(len(self.splats["means"]), device=self.device)
                 self.grad_count = 0
 
             # Pruning - only during refinement phase, AFTER strategy
@@ -2628,7 +2711,12 @@ class FreeTime4DRunner:
         device = self.device
 
         # Create export directory
-        ply_dir = f"{cfg.result_dir}/ply_sequence_step{step}"
+        use_frames_layout = cfg.export_ply_layout == "frames"
+        iteration = step + 1
+        if use_frames_layout:
+            ply_dir = os.path.join(cfg.result_dir, "frames")
+        else:
+            ply_dir = f"{cfg.result_dir}/ply_sequence_step{step}"
         os.makedirs(ply_dir, exist_ok=True)
 
         # Get frame range
@@ -2637,9 +2725,21 @@ class FreeTime4DRunner:
         n_frames = end_frame - start_frame
         frame_step = cfg.export_ply_frame_step
 
+        # Align exported per-frame timestamps with the held-out test view when sync.json
+        # is active and there is a single test camera (lossless PLY vs. val parity).
+        sync_offsets = getattr(self, "sync_offsets", {})
+        test_set = getattr(self, "test_set", [])
+        export_frame_shift = 0.0
+        if sync_offsets and hasattr(self, "parser") and len(test_set) == 1:
+            test_cam_name = self.parser.camera_names[test_set[0]]
+            if test_cam_name in sync_offsets:
+                export_frame_shift = -float(cfg.video_fps) * float(sync_offsets[test_cam_name])
+
         n_export_frames = len(range(0, n_frames, frame_step))
         print(f"  Exporting {n_export_frames} frames (every {frame_step}) from {start_frame} to {end_frame}")
-        print(f"  Output directory: {ply_dir}")
+        print(f"  Layout: {cfg.export_ply_layout} | Output directory: {ply_dir}")
+        if abs(export_frame_shift) > 1e-9:
+            print(f"  Export timestamp aligned to test camera (shift={export_frame_shift:+.4f} frames)")
 
         # Get base Gaussian parameters (constant across time)
         # gsplat's exporter accepts raw log-scales and opacity logits.
@@ -2650,8 +2750,8 @@ class FreeTime4DRunner:
 
         exported = 0
         for frame in tqdm.trange(0, n_frames, frame_step, desc="Exporting PLY"):
-            # Compute normalized time t in [0, 1]
-            t = frame / max(n_frames - 1, 1)
+            # Compute normalized time t (matching test view timestamp if aligned)
+            t = (float(frame) + export_frame_shift) / max(n_frames - 1, 1)
 
             # Compute positions at time t: µx(t) = µx + v·(t-µt)
             means_t = self.compute_positions_at_time(t)  # [N, 3]
@@ -2684,7 +2784,14 @@ class FreeTime4DRunner:
                 print(f"  Frame {frame}: {n_visible:,} / {len(opacities_t):,} Gaussians visible (t={t:.3f})")
 
             # Export to PLY (only visible Gaussians)
-            filepath = os.path.join(ply_dir, f"frame_{frame:06d}.ply")
+            if use_frames_layout:
+                frame_iter_dir = os.path.join(
+                    ply_dir, f"{frame:04d}", "point_cloud", f"iteration_{iteration}"
+                )
+                os.makedirs(frame_iter_dir, exist_ok=True)
+                filepath = os.path.join(frame_iter_dir, "point_cloud.ply")
+            else:
+                filepath = os.path.join(ply_dir, f"frame_{frame:06d}.ply")
             export_splats(
                 means=means_visible,
                 scales=scales_visible,
@@ -2698,6 +2805,56 @@ class FreeTime4DRunner:
             exported += 1
 
         print(f"  Exported {exported} PLY files to {ply_dir}")
+        if hasattr(self, "parser"):
+            cam_path = (
+                os.path.join(cfg.result_dir, "cameras_normalized.json")
+                if use_frames_layout
+                else os.path.join(ply_dir, "cameras_normalized.json")
+            )
+            self._save_normalized_cameras(cam_path, export_frame_shift=export_frame_shift)
+
+    def _save_normalized_cameras(self, path: str, export_frame_shift: float = 0.0):
+        """Save normalized camera poses/intrinsics for standalone PLY evaluation."""
+        test_set = getattr(self, "test_set", [])
+        sync_offsets = getattr(self, "sync_offsets", {})
+        video_fps = float(self.cfg.video_fps)
+        cameras_payload = []
+        for idx, (cam_name, cam_id) in enumerate(zip(self.parser.camera_names, self.parser.camera_ids)):
+            w, h = self.parser.imsize_dict[cam_id]
+            sync_sec = float(sync_offsets.get(str(cam_name), 0.0)) if sync_offsets else 0.0
+            cameras_payload.append({
+                "index": int(idx),
+                "camera_id": int(cam_id),
+                "name": str(cam_name),
+                "is_test": bool(idx in test_set),
+                "width": int(w),
+                "height": int(h),
+                "sync_offset_sec": sync_sec,
+                "sync_offset_frames": float(video_fps * sync_sec),
+                "K": self.parser.Ks_dict[cam_id].tolist(),
+                "camtoworld": self.parser.camtoworlds[idx].tolist(),
+            })
+        payload = {
+            "data_dir": self.cfg.data_dir,
+            "start_frame": int(self.cfg.start_frame),
+            "end_frame": int(self.cfg.end_frame),
+            "n_frames": int(self.cfg.end_frame - self.cfg.start_frame),
+            "sh_degree": int(self.cfg.sh_degree),
+            "near_plane": float(self.cfg.near_plane),
+            "far_plane": float(self.cfg.far_plane),
+            "antialiased": bool(self.cfg.antialiased),
+            "scene_scale": float(self.scene_scale),
+            "video_fps": video_fps,
+            "use_sync_json": bool(self.cfg.use_sync_json and bool(sync_offsets)),
+            "export_time_offset_frames": float(export_frame_shift),
+            "transform": self.parser.transform.tolist(),
+            "test_camera_indices": [int(i) for i in test_set],
+            "test_camera_names": [str(self.parser.camera_names[i]) for i in test_set],
+            "cameras": cameras_payload,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        print(f"  Saved normalized cameras to {path}")
 
 
 def main(local_rank: int, world_rank: int, world_size: int, cfg: Config):
@@ -2729,27 +2886,27 @@ if __name__ == "__main__":
     Usage:
 
     # Training with DefaultStrategy
-    CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py default \
+    CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py default \
         --data-dir /path/to/data \
         --init-npz-path /path/to/init_points.npz \
         --result-dir /path/to/results \
         --start-frame 0 --end-frame 300
 
     # Training with MCMCStrategy
-    CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \
+    CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py mcmc \
         --data-dir /path/to/data \
         --init-npz-path /path/to/init_points.npz \
         --result-dir /path/to/results
 
     # Resume training from checkpoint
-    CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \
+    CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py mcmc \
         --data-dir /path/to/data \
         --init-npz-path /path/to/init_points.npz \
         --result-dir /path/to/results \
         --ckpt-path /path/to/results/ckpts/ckpt_29999.pt
 
     # Export PLY sequence and videos from checkpoint (no training)
-    CUDA_VISIBLE_DEVICES=0 python simple_trainer_freetime_4d.py mcmc \
+    CUDA_VISIBLE_DEVICES=0 python src/simple_trainer.py mcmc \
         --data-dir /path/to/data \
         --init-npz-path /path/to/init_points.npz \
         --result-dir /path/to/results \
@@ -2850,6 +3007,169 @@ if __name__ == "__main__":
 
                 # ============ Random Background ============
                 random_bkgd=False,            # Disabled for 4D
+            ),
+        ),
+        "paper_selfcap": (
+            "Paper-aligned FreeTimeGS recipe for SelfCap (RoMa 4D init, sh_degree=2, antialiased, "
+            "visible-masked 4D reg, reset_every=3000/pause=1000/prune_scale3d=0.15, VGG LPIPS eval).",
+            Config(
+                # ============ RoMa / Dense+Dynamic Init (preserves NPZ per-point durations) ============
+                no_sampling=True,
+                max_samples=0,
+                use_keyframe_sampling=True,
+                keyframe_step=-1,
+                init_opacity=0.2,
+                init_scale=1.0,
+                sh_degree=2,
+
+                # ============ Velocity & Temporal Duration (60-frame SelfCap scale) ============
+                use_velocity=True,
+                velocity_lr_start=6e-4,
+                velocity_lr_end=2e-5,
+                times_lr=5e-4,
+                durations_lr=2e-3,
+                auto_init_duration=True,
+                init_duration=-1.0,
+                init_duration_multiplier=2.0,
+
+                # ============ Paper Densification + 360°-Safe Reset + Periodic Relocation ============
+                strategy=DefaultStrategy(
+                    verbose=True,
+                    prune_opa=0.005,
+                    grow_grad2d=0.00035,
+                    grow_scale3d=0.01,
+                    prune_scale3d=0.15,
+                    refine_start_iter=500,
+                    refine_stop_iter=16_500,
+                    refine_every=100,
+                    reset_every=3_000,
+                    pause_refine_after_reset=1_000,
+                    absgrad=False,
+                ),
+                use_relocation=True,
+                relocation_every=100,
+                densification_start_step=500,
+                relocation_stop_iter=16_500,
+                relocation_opacity_threshold=0.005,
+                relocation_max_ratio=0.02,
+                relocation_lambda_grad=0.5,
+                relocation_lambda_opa=0.5,
+
+                # ============ Paper Regularization & Eval ============
+                max_steps=30_000,
+                eval_steps=[10_000, 20_000, 30_000],
+                save_steps=[30_000],
+                eval_sample_every=1,
+                lpips_net="vgg",
+                lpips_interval=10,
+                lambda_img=0.8,
+                lambda_ssim=0.2,
+                lambda_perc=0.0,
+                lambda_4d_reg=1e-2,
+                mask_4d_reg_to_visible=True,
+                lambda_duration_reg=0.0,
+                near_plane=0.2,
+                antialiased=True,
+                packed=True,
+                random_bkgd=False,
+
+                # ============ Uncompressed Per-Frame PLY Export (QUEEN layout) ============
+                export_ply=True,
+                export_ply_compact=False,
+                export_ply_format="ply",
+                export_ply_layout="frames",
+                export_ply_frame_step=1,
+                export_ply_steps=[30_000],
+                export_ply_opacity_threshold=0.0039,
+            ),
+        ),
+        "paper_n3dv": (
+            "Paper-aligned FreeTimeGS recipe for Neural 3D Video (300 frames, 1352x1014, "
+            "sh_degree=2, antialiased, visible-masked 4D reg, low static velocity drift, "
+            "prune_scale3d=100, 30k main + 5k low-LR polish).",
+            Config(
+                # ============ Static + Multi-Keyframe Dynamic Init ============
+                no_sampling=True,
+                max_samples=0,
+                use_keyframe_sampling=True,
+                keyframe_step=-1,
+                init_opacity=0.2,
+                init_scale=1.0,
+                sh_degree=2,
+
+                # ============ Velocity & Temporal Duration (300-frame scale) ============
+                use_velocity=True,
+                velocity_lr_start=2e-4,
+                velocity_lr_end=1e-5,
+                times_lr=2e-4,
+                durations_lr=2e-3,
+                auto_init_duration=True,
+                init_duration=-1.0,
+                init_duration_multiplier=2.0,
+                min_duration_frames=1.0,
+
+                # ============ Paper Densification + Unbounded-Safe Reset + Relocation ============
+                strategy=DefaultStrategy(
+                    verbose=True,
+                    prune_opa=0.005,
+                    grow_grad2d=0.00025,
+                    grow_scale3d=0.01,
+                    prune_scale3d=100.0,
+                    refine_start_iter=500,
+                    refine_stop_iter=20_000,
+                    refine_every=100,
+                    reset_every=8_000,
+                    pause_refine_after_reset=1_500,
+                    absgrad=False,
+                ),
+                use_relocation=True,
+                relocation_every=100,
+                densification_start_step=500,
+                relocation_stop_iter=20_000,
+                relocation_opacity_threshold=0.005,
+                relocation_max_ratio=0.02,
+                relocation_lambda_grad=0.5,
+                relocation_lambda_opa=0.5,
+
+                # ============ Paper Regularization, Low-LR Polish & Eval ============
+                max_steps=35_000,
+                lr_schedule_steps=40_000,
+                phases=[
+                    TrainingPhase(
+                        start_step=30_000,
+                        allow_relocation=False,
+                        position_lr_factor=0.2,
+                        velocity_lr_factor=0.2,
+                        temporal_lr_factor=0.1,
+                        appearance_lr_factor=0.1,
+                        lambda_4d_reg_factor=0.0,
+                        lambda_perc_factor=0.0,
+                    ),
+                ],
+                eval_steps=[15_000, 30_000, 35_000],
+                save_steps=[35_000],
+                eval_sample_every=1,
+                lpips_net="alex",
+                lpips_interval=4,
+                lambda_img=0.8,
+                lambda_ssim=0.2,
+                lambda_perc=0.0,
+                lambda_4d_reg=1e-2,
+                mask_4d_reg_to_visible=True,
+                lambda_duration_reg=0.0,
+                near_plane=0.5,
+                antialiased=True,
+                packed=True,
+                random_bkgd=False,
+
+                # ============ Uncompressed Per-Frame PLY Export (QUEEN layout) ============
+                export_ply=True,
+                export_ply_compact=False,
+                export_ply_format="ply",
+                export_ply_layout="frames",
+                export_ply_frame_step=1,
+                export_ply_steps=[35_000],
+                export_ply_opacity_threshold=0.0039,
             ),
         ),
     }

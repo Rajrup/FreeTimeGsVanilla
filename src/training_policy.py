@@ -21,7 +21,10 @@ class TrainingPhase:
     allow_relocation: bool | None = None
     position_lr_factor: float | None = None
     velocity_lr_factor: float | None = None
+    temporal_lr_factor: float | None = None
     appearance_lr_factor: float | None = None
+    lambda_4d_reg_factor: float | None = None
+    lambda_perc_factor: float | None = None
     foreground_mse_weight: float | None = None
     lpips_interval: int | None = None
 
@@ -34,7 +37,11 @@ def validate_phases(cfg):
         if phase.start_step < 0 or phase.start_step <= previous:
             raise ValueError("Training phases must have strictly increasing nonnegative start steps")
         previous = phase.start_step
-        for name in ("position_lr_factor", "velocity_lr_factor", "appearance_lr_factor", "foreground_mse_weight"):
+        for name in (
+            "position_lr_factor", "velocity_lr_factor", "temporal_lr_factor",
+            "appearance_lr_factor", "lambda_4d_reg_factor", "lambda_perc_factor",
+            "foreground_mse_weight",
+        ):
             value = getattr(phase, name)
             if value is not None and (not math.isfinite(value) or value < 0):
                 raise ValueError(f"Invalid phase {name}")
@@ -46,7 +53,9 @@ def phase_at_step(cfg, step: int) -> TrainingPhase:
     phase = TrainingPhase(
         freeze_times=cfg.freeze_times, freeze_durations=cfg.freeze_durations,
         allow_relocation=True, position_lr_factor=1., velocity_lr_factor=1.,
-        appearance_lr_factor=1., foreground_mse_weight=cfg.lambda_foreground,
+        temporal_lr_factor=1., appearance_lr_factor=1.,
+        lambda_4d_reg_factor=1., lambda_perc_factor=1.,
+        foreground_mse_weight=cfg.lambda_foreground,
         lpips_interval=cfg.lpips_interval,
     )
     for update in cfg.phases:
@@ -67,7 +76,8 @@ def apply_phase(runner, step: int) -> TrainingPhase:
     rates = dict(
         means=cfg.position_lr * runner.scene_scale * .01 ** progress * phase.position_lr_factor,
         velocities=cfg.velocity_lr_start * (cfg.velocity_lr_end / cfg.velocity_lr_start) ** progress * phase.velocity_lr_factor,
-        times=cfg.times_lr, durations=cfg.durations_lr,
+        times=cfg.times_lr * phase.temporal_lr_factor,
+        durations=cfg.durations_lr * phase.temporal_lr_factor,
     )
     for name in ("scales", "quats", "opacities", "sh0", "shN"):
         rates[name] = getattr(cfg, f"{name}_lr") * phase.appearance_lr_factor
